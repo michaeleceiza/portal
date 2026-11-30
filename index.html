@@ -610,8 +610,15 @@
      de CPF (hero, título e rodapé aparecem sem autenticação nenhuma). Buscá-la no
      servidor exigiria migração + RPC pública + grant ao anon + um round-trip, e
      ainda deixaria a tela de entrada sem identidade enquanto carrega. Para um
-     escritório, config no arquivo custa zero e não fecha porta: o `snapshot.marca`
-     (aplicado depois do gate) já sobrescreve o que quiser. */
+     escritório, config no arquivo custa zero.
+
+     A MARCA SÓ VEM DAQUI (ciclo 1.984). Até então o `snapshot.marca` gravado no
+     servidor sobrescrevia este objeto depois do gate — e o snapshot é o que
+     qualquer um que consiga publicar escreve. Um snapshot adulterado trocava o
+     WhatsApp, o telefone e o e-mail do escritório pelos de um golpista, na página
+     com o endereço do escritório e o processo verdadeiro do cliente: o golpe do
+     "falso advogado" pronto. O app nunca mandou `marca` no snapshot; contato do
+     escritório muda republicando ESTA página, não pelo servidor. */
   var MARCA = {
     nome: "Eceiza Nunes Advogados Associados",
     titulo: "Portal do Cliente — Eceiza Nunes Advogados Associados",
@@ -1069,12 +1076,31 @@
     return "Não foi possível carregar as informações agora. Tente novamente em instantes.";
   }
 
+  // ===== Acesso recusado no envio e no download (ciclo 1.984) =====
+  // O servidor novo DEVOLVE `{"erro":"acesso"}` (link inválido, portal revogado,
+  // origem bloqueada ou CPF errado — de propósito, sem dizer qual) em vez de
+  // lançar: o lançamento desfazia o registro da tentativa. O servidor antigo
+  // continua lançando "link invalido" / "cpf nao confere" / "muitas tentativas".
+  // As duas formas caem na MESMA mensagem, nos dois fluxos.
+  var ERRO_ACESSO = "acesso nao confirmado";
+  var MENSAGEM_ACESSO = "Não foi possível confirmar o seu acesso. Atualize a página e informe o CPF novamente — se continuar, fale com o escritório.";
+  function ehErroDeAcesso(m) {
+    return /acesso nao confirmado|link invalido|cpf nao confere|muitas tentativas|limite de acessos/i.test(m || "");
+  }
+  // Resposta do servidor novo com recusa de acesso vira exceção — o `catch` de
+  // quem chama mostra MENSAGEM_ACESSO. Sem isto, `{"erro":...}` com HTTP 200
+  // passaria por sucesso ("recebido") sem nada ter sido gravado.
+  function exigirAcesso(resposta) {
+    if (resposta && typeof resposta === "object" && resposta.erro) throw new Error(ERRO_ACESSO);
+    return resposta;
+  }
+
   // Erros do envio de documento (item #21) — mensagens específicas do fluxo de upload.
   function mensagemAmigavelDocumento(m) {
     if (/maior que 25 ?mb/i.test(m))
       return "Este arquivo passa de 25 MB e não foi enviado. Tente compactar o arquivo, dividir em partes menores, ou entre em contato com o escritório para enviar de outra forma.";
-    if (/link invalido|cpf nao confere/i.test(m))
-      return "Sua sessão expirou. Atualize a página e informe o CPF novamente para continuar o envio.";
+    if (ehErroDeAcesso(m))
+      return MENSAGEM_ACESSO;
     if (/documento nao encontrado/i.test(m))
       return "Este documento não está mais disponível para envio. Atualize a página.";
     return "Não foi possível enviar agora. Verifique sua conexão e tente novamente.";
@@ -1662,11 +1688,13 @@
       leitor.onload = async function () {
         try {
           var base64 = String(leitor.result || "").replace(/^data:[^,]*,/, "");
-          await rpc("portal_documento_enviar", {
+          // Servidor antigo: 204 sem corpo (null) no sucesso. Novo: {"ok":true}
+          // ou {"erro":"acesso"} — este último NÃO é sucesso.
+          exigirAcesso(await rpc("portal_documento_enviar", {
             p_token: token, p_cpf: cpfAtual, p_documento_id: item.id,
             p_nome_arquivo: arquivo.name, p_content_type: arquivo.type,
             p_conteudo_base64: base64
-          });
+          }));
           item.enviado = true;
           atualizarItemChecklist(li, item); // some o input, mostra "recebido" — sem reload.
         } catch (err) {
@@ -1798,10 +1826,8 @@
   function mensagemAmigavelEntrega(m) {
     if (/indisponivel/i.test(m))
       return "Este arquivo não está mais disponível — o prazo para baixar terminou. Peça ao escritório que envie de novo.";
-    if (/muitas tentativas|limite de acessos/i.test(m))
-      return "Houve muitas tentativas de acesso com CPF incorreto neste portal. Por segurança, o acesso fica suspenso por algumas horas — tente de novo mais tarde ou fale com o escritório.";
-    if (/link invalido|cpf nao confere/i.test(m))
-      return "Sua sessão expirou. Atualize a página e informe o CPF novamente para baixar.";
+    if (ehErroDeAcesso(m))
+      return MENSAGEM_ACESSO;
     return "Não foi possível baixar agora. Verifique sua conexão e tente novamente.";
   }
 
@@ -1842,9 +1868,9 @@
       status.textContent = "";
       var url = null;
       try {
-        var r = await rpc("portal_entrega_baixar", {
+        var r = exigirAcesso(await rpc("portal_entrega_baixar", {
           p_token: token, p_cpf: cpfAtual, p_entrega_id: entrega.id
-        });
+        }));
         var blob = base64ParaBlob(r.conteudo_base64, r.content_type);
         url = URL.createObjectURL(blob);
         var a = document.createElement("a");
@@ -1915,21 +1941,9 @@
       }
     }
 
-    /* Marca vinda do snapshot (opcional) sobrescreve a embutida — mesmo padrão do
-       avatar acima. Serve para o dia em que o app passar a mandar `snap["marca"]`
-       (nome, contatos), sem precisar republicar a página a cada mudança.
-       O embutido continua sendo o DEFAULT porque o hero e o rodapé são desenhados
-       antes do gate de CPF: marca só pelo snapshot deixaria a tela de entrada sem
-       identidade. Campo ausente = nada muda. */
-    if (resposta.snapshot && resposta.snapshot.marca &&
-        typeof resposta.snapshot.marca === "object") {
-      var mistura = {}, k;
-      for (k in MARCA) if (Object.prototype.hasOwnProperty.call(MARCA, k)) mistura[k] = MARCA[k];
-      for (k in resposta.snapshot.marca)
-        if (Object.prototype.hasOwnProperty.call(resposta.snapshot.marca, k))
-          mistura[k] = resposta.snapshot.marca[k];
-      aplicarMarca(mistura);
-    }
+    /* A marca NÃO é lida do snapshot (ciclo 1.984): contato do escritório vindo
+       do servidor é o que um snapshot adulterado usaria para desviar o cliente
+       para o WhatsApp de um golpista. Ver o comentário sobre `MARCA`, no topo. */
 
     var alvo = $("processos");
     while (alvo.firstChild) alvo.removeChild(alvo.firstChild);
